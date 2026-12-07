@@ -2,18 +2,25 @@
  * script.js — Tala Restaurant & Café
  * ────────────────────────────────────
  * Handles all rendering and interactivity.
- * Menu content comes from menu-data.js (categories + dishes arrays).
- *
- * Architecture:
- *  renderCategories() → builds nav tabs + menu sections from `categories`
- *  renderDishes()     → fills each section grid from `dishes`
- *  renderDishCard()   → returns a single <article> DOM node
- *
- * Adding new content = editing menu-data.js only. No HTML changes needed.
+ * Supports Emergency Local Mode (menu-data.js) + Supabase with automatic fallback,
+ * plus progressive section-by-section & image-by-image lazy loading.
  */
+
+const EMERGENCY_LOCAL_MODE = true; // وضع الطوارئ: تحميل المنيو محلياً بدون الضغط على Supabase
+const FALLBACK_DISH_IMAGE = 'images/tala01.jpeg';
+const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 let categories = [];
 let dishes = [];
+let dishesByCategory = {};
+let renderedSections = new Set();
+let sectionLazyObserver = null;
+let lazyImageObserver = null;
+let revealObserver = null;
+let isJumpingToSection = false;
+let jumpResetTimer = null;
+let categoryTabsBound = false;
+let dishDelegationBound = false;
 
 /* ══════════════════════════════════════════════════════
    STATE
@@ -123,14 +130,33 @@ function releaseFocus(container) {
 }
 
 /* ══════════════════════════════════════════════════════
-   RENDER — CATEGORIES
-   Reads `categories` from menu-data.js.
-   Generates navbar tabs + menu sections.
+   RENDER — CATEGORIES & PROGRESSIVE SECTION SHELLS
+   Generates navbar tabs + lightweight section shells.
+   Dishes inside each section render lazily on demand.
 ══════════════════════════════════════════════════════ */
+function indexDishesByCategory() {
+  dishesByCategory = dishes.reduce((acc, dish) => {
+    if (!acc[dish.category]) acc[dish.category] = [];
+    acc[dish.category].push(dish);
+    return acc;
+  }, {});
+}
+
+function estimateGridMinHeight(dishCount) {
+  if (!dishCount) return 120;
+  const w = window.innerWidth || 390;
+  const cols = w <= 560 ? 1 : (w <= 900 ? 2 : 4);
+  const rows = Math.max(1, Math.ceil(dishCount / cols));
+  const rowHeight = w <= 560 ? 310 : 280;
+  return rows * rowHeight;
+}
+
 function renderCategories() {
-  /* Clear existing content to prevent duplicates on re-render */
+  /* Clear existing content and reset progressive render state */
   dom.categoryTabsList.innerHTML = '';
   dom.menuMain.innerHTML = '';
+  renderedSections.clear();
+  indexDishesByCategory();
 
   categories.forEach((cat, index) => {
     /* ── Navbar tab ── */
@@ -148,21 +174,25 @@ function renderCategories() {
     li.appendChild(btn);
     dom.categoryTabsList.appendChild(li);
 
-    /* ── Menu section ── */
+    /* ── Lightweight menu section shell (dishes load when scrolled into view) ── */
+    const catDishes = dishesByCategory[cat.id] || [];
+    const estHeight = estimateGridMinHeight(catDishes.length);
+
     const section = document.createElement('section');
     section.className = 'menu-section reveal';
     section.id = `section-${cat.id}`;
     section.dataset.category = cat.id;
+    section.dataset.rendered = 'false';
     section.setAttribute('aria-labelledby', `cat-heading-${cat.id}`);
 
     section.innerHTML = `
       <div class="section-header">
         <h2 id="cat-heading-${cat.id}" class="section-title">
-          <span class="section-title__icon">${cat.icon}</span> <span translate="no">${cat[getLangKey('title')] || cat.title}</span>
+          <span class="section-title__icon">${cat.icon || ''}</span> <span translate="no">${cat[getLangKey('title')] || cat.title}</span>
         </h2>
         <div class="section-title__line" aria-hidden="true"></div>
       </div>
-      <div class="dishes-grid" id="grid-${cat.id}"></div>
+      <div class="dishes-grid" id="grid-${cat.id}" style="min-height: ${estHeight}px;"></div>
     `;
 
     dom.menuMain.appendChild(section);
@@ -171,9 +201,7 @@ function renderCategories() {
 
 /* ══════════════════════════════════════════════════════
    RENDER — SINGLE DISH CARD
-   Returns an <article> DOM element.
-   Uses event delegation parent instead of inline listeners
-   to keep memory footprint low.
+   Returns an <article> DOM element with deferred image src.
 ══════════════════════════════════════════════════════ */
 function renderDishCard(dish) {
   const card = document.createElement('article');
@@ -187,13 +215,17 @@ function renderDishCard(dish) {
   card.dataset.search   = `${dish.name} ${dish.name_en || ''} ${dish.name_ku || ''}`.toLowerCase();
   card.dataset.category = dish.category;
 
+  const imgSrc = dish.image || FALLBACK_DISH_IMAGE;
+
   card.innerHTML = `
-    <div class="dish-card__img-wrap">
+    <div class="dish-card__img-wrap is-loading">
       <img
-        data-src="${dish.image}"
-        src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        data-src="${imgSrc}"
+        src="${TRANSPARENT_PIXEL}"
         alt="${dish.name}"
         class="dish-card__img lazy-img"
+        loading="lazy"
+        decoding="async"
       />
     </div>
     <div class="dish-card__body">
@@ -206,33 +238,44 @@ function renderDishCard(dish) {
 }
 
 /* ══════════════════════════════════════════════════════
-   RENDER — ALL DISHES
-   Reads `dishes` from menu-data.js.
-   Groups by category and fills each section grid.
+   RENDER — PROGRESSIVE SECTION-BY-SECTION DISHES
+   Renders only the requested category section on demand
+   so the browser never creates or fetches off-screen sections.
 ══════════════════════════════════════════════════════ */
-function renderDishes() {
-  /* Group dishes by category for a single-pass approach */
-  const byCategory = dishes.reduce((acc, dish) => {
-    if (!acc[dish.category]) acc[dish.category] = [];
-    acc[dish.category].push(dish);
-    return acc;
-  }, {});
+function renderSectionDishes(catId) {
+  if (!catId || renderedSections.has(catId)) return;
 
-  Object.entries(byCategory).forEach(([catId, catDishes]) => {
-    const grid = document.getElementById(`grid-${catId}`);
-    if (!grid) {
-      console.warn(`[Tala Menu] No grid found for category "${catId}". Check menu-data.js.`);
-      return;
+  const grid = document.getElementById(`grid-${catId}`);
+  const section = document.getElementById(`section-${catId}`);
+  if (!grid) return;
+
+  renderedSections.add(catId);
+  if (section) section.dataset.rendered = 'true';
+
+  const catDishes = dishesByCategory[catId] || [];
+  grid.innerHTML = '';
+  grid.style.minHeight = '';
+
+  const fragment = document.createDocumentFragment();
+  catDishes.forEach(dish => fragment.appendChild(renderDishCard(dish)));
+  grid.appendChild(fragment);
+
+  /* Observe newly created images for strict viewport lazy loading */
+  observeLazyImagesIn(grid);
+}
+
+function renderAllRemainingSections() {
+  categories.forEach(cat => {
+    if (!renderedSections.has(cat.id)) {
+      renderSectionDishes(cat.id);
     }
-
-    /* Clear grid before filling */
-    grid.innerHTML = '';
-
-    /* DocumentFragment batches DOM writes — one reflow per category */
-    const fragment = document.createDocumentFragment();
-    catDishes.forEach(dish => fragment.appendChild(renderDishCard(dish)));
-    grid.appendChild(fragment);
   });
+}
+
+function renderDishes() {
+  /* Progressive mode: initialize observers and only render what is currently in view */
+  initLazyImages();
+  initSectionLazyLoader();
 }
 
 /* ══════════════════════════════════════════════════════
@@ -240,24 +283,50 @@ function renderDishes() {
 ══════════════════════════════════════════════════════ */
 let promoDish = null;
 
-async function showPromoFeaturedModal() {
-  // Load from excellence_items table
-  try {
-    const client = getSupabaseClient();
-    const { data, error } = await client
-      .from('excellence_items')
-      .select('*')
-      .limit(1);
+function getLocalPromoDish() {
+  const localIds = (window.TALA_LOCAL_DATA && window.TALA_LOCAL_DATA.excellenceIds) || [];
+  for (const id of localIds) {
+    const match = dishes.find(d => d.id === id);
+    if (match) return match;
+  }
+  return dishes.length > 0 ? dishes[0] : null;
+}
 
-    if (error || !data || data.length === 0) return;
-    promoDish = data[0];
-  } catch (e) {
-    // If no excellence_items table yet, silently skip
-    return;
+async function showPromoFeaturedModal() {
+  promoDish = null;
+
+  if (EMERGENCY_LOCAL_MODE) {
+    promoDish = getLocalPromoDish();
+  } else {
+    // Load from excellence_items table with local fallback
+    try {
+      const client = getSupabaseClient();
+      const { data, error } = await client
+        .from('excellence_items')
+        .select('*')
+        .limit(1);
+
+      if (!error && data && data.length > 0) {
+        promoDish = data[0];
+      } else {
+        promoDish = getLocalPromoDish();
+      }
+    } catch (e) {
+      promoDish = getLocalPromoDish();
+    }
   }
 
+  if (!promoDish) return;
+
   // Populate elements
-  dom.promoImg.src = promoDish.image || 'images/default-dish.jpg';
+  dom.promoImg.onerror = () => {
+    if (!dom.promoImg.dataset.fallbackApplied) {
+      dom.promoImg.dataset.fallbackApplied = '1';
+      dom.promoImg.src = FALLBACK_DISH_IMAGE;
+    }
+  };
+  dom.promoImg.dataset.fallbackApplied = '';
+  dom.promoImg.src = promoDish.image || FALLBACK_DISH_IMAGE;
   dom.promoImg.alt = promoDish[getLangKey('name')] || promoDish.name;
   dom.promoTitle.textContent = promoDish[getLangKey('name')] || promoDish.name;
   dom.promoPrice.textContent = formatPrice(promoDish.price);
@@ -336,6 +405,9 @@ function initPromoModal() {
    Works for dynamically added dishes without re-binding.
 ══════════════════════════════════════════════════════ */
 function initDishCardDelegation() {
+  if (dishDelegationBound) return;
+  dishDelegationBound = true;
+
   dom.menuMain.addEventListener('click', (e) => {
     const card = e.target.closest('.dish-card');
     if (!card) return;
@@ -404,22 +476,34 @@ function setActiveTab(activeTab) {
 }
 
 function initCategoryTabs() {
-  /* ── Click: activate + smooth-scroll to menu section ── */
-  dom.categoryTabsList.addEventListener('click', e => {
-    const tab = e.target.closest('.cat-tab');
-    if (!tab) return;
-    
-    const section = document.getElementById(`section-${tab.dataset.category}`);
-    if (!section) return;
+  if (!categoryTabsBound) {
+    categoryTabsBound = true;
 
-    /* Use a stable offset for fixed navbar (approx 100px on mobile) */
-    const offset = dom.navbar.offsetHeight || 100;
-    const top    = section.getBoundingClientRect().top + window.scrollY - offset + 2;
-    
-    window.scrollTo({ top, behavior: 'smooth' });
-    
-    /* Active state will be handled by IntersectionObserver during scroll */
-  });
+    /* ── Click: render ONLY target section & jump without loading skipped sections ── */
+    dom.categoryTabsList.addEventListener('click', e => {
+      const tab = e.target.closest('.cat-tab');
+      if (!tab) return;
+
+      const catId = tab.dataset.category;
+      const section = document.getElementById(`section-${catId}`);
+      if (!section) return;
+
+      setActiveTab(tab);
+
+      /* Pause intermediate lazy loading while jumping straight to the target section */
+      startProgrammaticJump(catId);
+
+      /* Use a stable offset for fixed navbar (approx 100px on mobile) */
+      const offset = dom.navbar.offsetHeight || 100;
+      const top    = Math.max(0, section.getBoundingClientRect().top + window.scrollY - offset + 2);
+
+      if (Math.abs(top - window.scrollY) < 12) {
+        finishProgrammaticJump();
+      } else {
+        window.scrollTo({ top, behavior: 'smooth' });
+      }
+    });
+  }
 
   observeCategorySections();
 }
@@ -434,6 +518,7 @@ function observeCategorySections() {
   const sections = document.querySelectorAll('.menu-section');
   /* rootMargin adjusted and threshold: 0 to handle very tall sections properly */
   categoryScrollObserver = new IntersectionObserver(entries => {
+    if (isJumpingToSection) return;
     entries.forEach(entry => {
       if (!entry.isIntersecting) return;
       const tab = dom.categoryTabsList.querySelector(
@@ -457,20 +542,24 @@ function observeCategorySections() {
    Must run AFTER renderCategories() has created sections.
 ══════════════════════════════════════════════════════ */
 function initReveal() {
-  const observer = new IntersectionObserver((entries) => {
+  if (revealObserver) {
+    revealObserver.disconnect();
+  }
+
+  revealObserver = new IntersectionObserver((entries) => {
     entries.forEach(entry => {
       if (entry.isIntersecting) {
         entry.target.classList.add('revealed');
-        observer.unobserve(entry.target);
+        revealObserver.unobserve(entry.target);
       }
     });
-  }, { rootMargin: '0px 0px -50px 0px', threshold: 0.05 });
+  }, { rootMargin: '0px 0px -30px 0px', threshold: 0.02 });
 
   document.querySelectorAll('.reveal').forEach(el => {
-    observer.observe(el);
+    revealObserver.observe(el);
     /* Safety: if it's already in viewport (e.g. mobile reload), reveal it */
     if (el.getBoundingClientRect().top < window.innerHeight) {
-        el.classList.add('revealed');
+      el.classList.add('revealed');
     }
   });
 }
@@ -508,6 +597,12 @@ function initSearch() {
 
 function filterDishes() {
   const query = dom.searchInput.value.trim().toLowerCase();
+
+  /* Only materialize remaining off-screen sections when the user actively searches */
+  if (query && renderedSections.size < categories.length) {
+    renderAllRemainingSections();
+  }
+
   const cards = document.querySelectorAll('.dish-card');
 
   cards.forEach(card => {
@@ -516,7 +611,8 @@ function filterDishes() {
 
   /* Show/hide "no results" message per grid */
   document.querySelectorAll('.dishes-grid').forEach(grid => {
-    const hasVisible = [...grid.querySelectorAll('.dish-card')].some(c => !c.classList.contains('hidden'));
+    const gridCards = [...grid.querySelectorAll('.dish-card')];
+    const hasVisible = gridCards.some(c => !c.classList.contains('hidden'));
     let noRes = grid.querySelector('.no-results');
 
     if (!hasVisible && query) {
@@ -530,6 +626,9 @@ function filterDishes() {
       noRes.remove();
     }
   });
+
+  /* Load images ONLY for visible matching cards now in the viewport */
+  triggerVisibleSectionsAndImages();
 }
 
 function clearSearch() {
@@ -544,11 +643,18 @@ function openDishModal(dish) {
   state.modalItem = dish;
   state.modalQty  = 1;
 
-  dom.modalImg.src            = dish.image;
+  dom.modalImg.onerror = () => {
+    if (!dom.modalImg.dataset.fallbackApplied) {
+      dom.modalImg.dataset.fallbackApplied = '1';
+      dom.modalImg.src = FALLBACK_DISH_IMAGE;
+    }
+  };
+  dom.modalImg.dataset.fallbackApplied = '';
+  dom.modalImg.src            = dish.image || FALLBACK_DISH_IMAGE;
   dom.modalImg.alt            = dish[getLangKey('name')] || dish.name;
   dom.modalTitle.textContent  = dish[getLangKey('name')] || dish.name;
   dom.modalPrice.textContent  = formatPrice(dish.price).replace(t('currency'), '').trim();
-  dom.modalDesc.textContent   = dish[getLangKey('description')] || dish.description;
+  dom.modalDesc.textContent   = dish[getLangKey('description')] || dish.description || '';
   dom.modalQtyVal.textContent = '1';
 
   dom.dishModal.classList.add('open');
@@ -770,48 +876,194 @@ function initLanguageSwitch() {
     // Dir and lang handle in i18n but re-applied here if needed
     updateStaticTranslations();
     
-    // Re-render dynamic components
-    dom.categoryTabsList.innerHTML = '';
-    dom.menuMain.innerHTML = '';
+    // Re-render dynamic components progressively
     renderCategories();
     renderDishes();
+    initReveal();
     if (state.modalItem) {
       openDishModal(state.modalItem);
     }
     renderCart();
-    filterDishes();
+    if (dom.searchInput.value.trim()) {
+      filterDishes();
+    }
     
     // Keep active tab visible
     const activeTab = document.querySelector('.cat-tab.active');
     if (activeTab) setActiveTab(activeTab);
 
-    // Re-observe newly rendered sections to fix missing ray
+    // Re-observe newly rendered sections & load visible ones
     observeCategorySections();
+    triggerVisibleSectionsAndImages();
   });
   
   updateStaticTranslations();
 }
 
 /* ══════════════════════════════════════════════════════
-   LAZY IMAGES
+   PROGRESSIVE SECTION & IMAGE LAZY LOADING
+   Loads section-by-section and image-by-image ONLY when
+   entering the customer's viewport (zero upfront pressure).
 ══════════════════════════════════════════════════════ */
+function loadSingleImage(img) {
+  if (!img || !img.dataset.src) return;
+  const src = img.dataset.src;
+  img.removeAttribute('data-src');
+
+  const markLoaded = () => {
+    img.classList.add('loaded');
+    const wrap = img.closest('.dish-card__img-wrap');
+    if (wrap) wrap.classList.remove('is-loading');
+  };
+
+  img.addEventListener('load', markLoaded, { once: true });
+  img.addEventListener('error', () => {
+    if (!img.dataset.fallbackApplied) {
+      img.dataset.fallbackApplied = '1';
+      img.src = FALLBACK_DISH_IMAGE;
+    }
+    markLoaded();
+  }, { once: true });
+
+  img.src = src;
+  if (img.complete && img.naturalWidth > 0) {
+    markLoaded();
+  }
+}
+
+function observeLazyImagesIn(container) {
+  if (!container || !lazyImageObserver) return;
+  container.querySelectorAll('img.lazy-img[data-src]').forEach(img => {
+    lazyImageObserver.observe(img);
+  });
+}
+
 function initLazyImages() {
-  const lazyObserver = new IntersectionObserver((entries, observer) => {
+  if (lazyImageObserver) {
+    lazyImageObserver.disconnect();
+  }
+
+  lazyImageObserver = new IntersectionObserver((entries, observer) => {
+    if (isJumpingToSection) return;
     entries.forEach(entry => {
       if (entry.isIntersecting) {
         const img = entry.target;
-        if (img.dataset.src) {
-          img.src = img.dataset.src;
-          img.removeAttribute('data-src');
-        }
+        const card = img.closest('.dish-card');
+        if (card && card.classList.contains('hidden')) return;
+        loadSingleImage(img);
         observer.unobserve(img);
       }
     });
-  }, { rootMargin: '200px 0px' });
+  }, { rootMargin: '80px 0px', threshold: 0.01 });
 
-  document.querySelectorAll('img.lazy-img').forEach(img => {
-    lazyObserver.observe(img);
+  observeLazyImagesIn(dom.menuMain);
+}
+
+function initSectionLazyLoader() {
+  if (sectionLazyObserver) {
+    sectionLazyObserver.disconnect();
+  }
+
+  sectionLazyObserver = new IntersectionObserver((entries, observer) => {
+    if (isJumpingToSection) return;
+    entries.forEach(entry => {
+      if (entry.isIntersecting) {
+        const section = entry.target;
+        const catId = section.dataset.category;
+        renderSectionDishes(catId);
+        section.classList.add('revealed');
+        observer.unobserve(section);
+      }
+    });
+  }, { rootMargin: '120px 0px', threshold: 0.01 });
+
+  document.querySelectorAll('.menu-section').forEach(section => {
+    if (!renderedSections.has(section.dataset.category)) {
+      sectionLazyObserver.observe(section);
+    }
   });
+
+  /* Check if any section is already visible right now (e.g. #menu mode) */
+  triggerVisibleSectionsAndImages();
+}
+
+function triggerVisibleSectionsAndImages() {
+  if (isJumpingToSection) return;
+  const viewH = window.innerHeight || 800;
+
+  /* 1. Render only sections currently within or right below the viewport */
+  document.querySelectorAll('.menu-section').forEach(section => {
+    const rect = section.getBoundingClientRect();
+    if (rect.top < viewH + 120 && rect.bottom > -120) {
+      const catId = section.dataset.category;
+      if (!renderedSections.has(catId)) {
+        renderSectionDishes(catId);
+      }
+      section.classList.add('revealed');
+      if (sectionLazyObserver) sectionLazyObserver.unobserve(section);
+    }
+  });
+
+  /* 2. Trigger only visible unloaded images */
+  document.querySelectorAll('img.lazy-img[data-src]').forEach(img => {
+    const card = img.closest('.dish-card');
+    if (card && card.classList.contains('hidden')) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+    if (rect.top < viewH + 80 && rect.bottom > -80) {
+      loadSingleImage(img);
+      if (lazyImageObserver) lazyImageObserver.unobserve(img);
+    }
+  });
+}
+
+let activeJumpScrollHandler = null;
+
+function finishProgrammaticJump() {
+  if (!isJumpingToSection) return;
+  isJumpingToSection = false;
+  clearTimeout(jumpResetTimer);
+  if (activeJumpScrollHandler) {
+    window.removeEventListener('scroll', activeJumpScrollHandler);
+    activeJumpScrollHandler = null;
+  }
+  window.removeEventListener('scrollend', finishProgrammaticJump);
+  triggerVisibleSectionsAndImages();
+}
+
+function startProgrammaticJump(targetCatId) {
+  /* Cancel any prior jump listeners */
+  if (activeJumpScrollHandler) {
+    window.removeEventListener('scroll', activeJumpScrollHandler);
+    activeJumpScrollHandler = null;
+  }
+  window.removeEventListener('scrollend', finishProgrammaticJump);
+  clearTimeout(jumpResetTimer);
+
+  isJumpingToSection = true;
+
+  /* Render ONLY the target section immediately so it is ready on arrival */
+  renderSectionDishes(targetCatId);
+  const targetSection = document.getElementById(`section-${targetCatId}`);
+  if (targetSection) {
+    targetSection.classList.add('revealed');
+    if (sectionLazyObserver) sectionLazyObserver.unobserve(targetSection);
+    /* Pre-warm only the first 2 images of the destination section */
+    const firstImgs = targetSection.querySelectorAll('img.lazy-img[data-src]');
+    for (let i = 0; i < Math.min(2, firstImgs.length); i++) {
+      loadSingleImage(firstImgs[i]);
+      if (lazyImageObserver) lazyImageObserver.unobserve(firstImgs[i]);
+    }
+  }
+
+  activeJumpScrollHandler = () => {
+    clearTimeout(jumpResetTimer);
+    jumpResetTimer = setTimeout(finishProgrammaticJump, 160);
+  };
+
+  window.addEventListener('scroll', activeJumpScrollHandler, { passive: true });
+  window.addEventListener('scrollend', finishProgrammaticJump, { once: true });
+  jumpResetTimer = setTimeout(finishProgrammaticJump, 750);
 }
 
 /* ══════════════════════════════════════════════════════
@@ -881,17 +1133,19 @@ function enterMenuMode() {
   document.body.classList.add('menu-mode');
   dom.navbar.classList.add('visible');
   
-  /* Ensure dishes are rendered if they somehow weren't */
-  if (dom.menuMain.children.length === 0) {
+  /* Ensure menu shells are built if they somehow weren't yet */
+  if (dom.menuMain.children.length === 0 && categories.length > 0) {
     renderCategories();
     renderDishes();
     initReveal();
   }
 
-  /* Force immediate reveal for sections since the hero is now gone */
-  document.querySelectorAll('.menu-section').forEach(s => s.classList.add('revealed'));
-  
   window.scrollTo(0, 0);
+
+  /* Immediately render and load ONLY the first visible section & its visible images */
+  requestAnimationFrame(() => {
+    triggerVisibleSectionsAndImages();
+  });
 }
 
 function exitMenuMode() {
@@ -955,11 +1209,39 @@ function getSupabaseClient() {
 }
 
 /**
+ * Loads menu data from local emergency backup (menu-data.js).
+ */
+function loadMenuFromLocalData() {
+  if (!window.TALA_LOCAL_DATA) {
+    throw new Error('Local menu backup data (menu-data.js) is missing.');
+  }
+  categories = window.TALA_LOCAL_DATA.categories || [];
+  dishes = window.TALA_LOCAL_DATA.dishes || [];
+  console.log(`[Tala Menu] Loaded ${categories.length} categories and ${dishes.length} dishes from local data.`);
+}
+
+/**
+ * Loads the menu from Supabase (or local emergency mode / automatic fallback).
+ */
+async function loadMenuData() {
+  if (EMERGENCY_LOCAL_MODE) {
+    loadMenuFromLocalData();
+    return;
+  }
+
+  try {
+    await loadMenuFromSupabase();
+  } catch (err) {
+    console.warn('[Tala Menu] Supabase unavailable, switching automatically to local backup:', err);
+    loadMenuFromLocalData();
+  }
+}
+
+/**
  * Loads the menu from Supabase if credentials are provided.
  */
 async function loadMenuFromSupabase() {
   const supabaseClient = getSupabaseClient();
-
 
   // Fetch categories ordered by sort_order
   const { data: catData, error: catError } = await supabaseClient
@@ -995,7 +1277,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Show a loading spinner in the menu container while fetching
   const menuContainer = document.getElementById('menu');
-  if (menuContainer) {
+  if (menuContainer && !EMERGENCY_LOCAL_MODE) {
     menuContainer.innerHTML = `
       <div style="text-align:center; padding: 100px 20px; color:var(--clr-gold-start);">
         <span class="spinner" style="border-width: 3px; width: 40px; height: 40px; border-color: var(--clr-gold-start) transparent var(--clr-gold-start) var(--clr-gold-start);"></span>
@@ -1013,10 +1295,10 @@ document.addEventListener('DOMContentLoaded', () => {
   initPromoModal();
   handleHashRouting();
 
-  /* Load menu from database asynchronously in the background */
-  loadMenuFromSupabase()
+  /* Load menu data (instant in Emergency Local Mode, or Supabase with auto-fallback) */
+  loadMenuData()
     .then(() => {
-      // Clear loading and build the menu
+      // Build lightweight category shells and attach progressive lazy loaders
       renderCategories();
       renderDishes();
 
@@ -1024,10 +1306,14 @@ document.addEventListener('DOMContentLoaded', () => {
       initCategoryTabs();
       initDishCardDelegation();
       initReveal();
-      initLazyImages();
+
+      // If already in #menu mode, immediately trigger first visible section & images
+      if (document.body.classList.contains('menu-mode')) {
+        triggerVisibleSectionsAndImages();
+      }
     })
     .catch(error => {
-      console.error('Failed to load menu from Supabase:', error);
+      console.error('Failed to load menu:', error);
       if (menuContainer) {
         menuContainer.innerHTML = `
           <div style="text-align:center; padding: 80px 20px; color:#ff4d4d; font-size:1.15rem; font-weight:bold;">

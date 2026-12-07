@@ -1,24 +1,25 @@
-const CACHE_NAME = 'tala-pwa-cache-v6';
+const CACHE_NAME = 'tala-pwa-cache-v7';
+const IMAGE_CACHE_NAME = 'tala-images-cache-v1';
 const urlsToCache = [
   './',
   './index.html',
   './style.css',
   './script.js',
+  './menu-data.js',
   './i18n.js',
   './supabase-config.js',
   './manifest.json',
   './images/logo.png',
   './images/hero-bg.png',
-  './images/logo.pwa.jpeg'
+  './images/logo.pwa.jpeg',
+  './images/tala01.jpeg'
 ];
 
-// Install Service Worker and cache initial resources
+// Install Service Worker and cache only essential shell assets (dish images load lazily on demand)
 self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
       .then(cache => {
-        console.log('ServiceWorker: Caching essential assets');
-        // We use a safe wrapper to ensure one missing file doesn't break everything
         return Promise.allSettled(urlsToCache.map(url => cache.add(url)));
       })
   );
@@ -31,8 +32,7 @@ self.addEventListener('activate', event => {
     caches.keys().then(cacheNames => {
       return Promise.all(
         cacheNames.map(cacheName => {
-          if (cacheName !== CACHE_NAME) {
-            console.log('Deleting old cache:', cacheName);
+          if (cacheName !== CACHE_NAME && cacheName !== IMAGE_CACHE_NAME) {
             return caches.delete(cacheName);
           }
         })
@@ -42,30 +42,45 @@ self.addEventListener('activate', event => {
   self.clients.claim();
 });
 
-// Fetch resources - Network First strategy (Always get latest if online)
+// Fetch strategy:
+// - Images: Cache-First (cached lazily ONLY after the user scrolls to that dish)
+// - Code/HTML/Data: Network-First (always receives latest updates immediately)
 self.addEventListener('fetch', event => {
-  // We only want to cache GET requests
   if (event.request.method !== 'GET') return;
+
+  const url = new URL(event.request.url);
+  const isImage = event.request.destination === 'image' ||
+                  /\.(jpe?g|png|webp|jfif|gif|avif)$/i.test(url.pathname);
+
+  if (isImage) {
+    event.respondWith(
+      caches.open(IMAGE_CACHE_NAME).then(cache =>
+        cache.match(event.request).then(cached => {
+          if (cached) return cached;
+          return fetch(event.request).then(response => {
+            if (response && (response.status === 200 || response.type === 'opaque')) {
+              cache.put(event.request, response.clone());
+            }
+            return response;
+          });
+        })
+      )
+    );
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)
       .then(response => {
-        // Make sure we got a valid response before caching
         if (!response || response.status !== 200 || response.type !== 'basic') {
           return response;
         }
-
-        // Clone response to put in cache
         const responseToCache = response.clone();
         caches.open(CACHE_NAME).then(cache => {
           cache.put(event.request, responseToCache);
         });
-
-        return response; // Return the fresh network response
+        return response;
       })
-      .catch(() => {
-        // If network fetch fails (user is offline), try the cache
-        return caches.match(event.request);
-      })
+      .catch(() => caches.match(event.request))
   );
 });
